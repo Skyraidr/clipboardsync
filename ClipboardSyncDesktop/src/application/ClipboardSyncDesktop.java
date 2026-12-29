@@ -16,13 +16,15 @@ import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.prefs.Preferences;
 import javax.imageio.ImageIO;
 
@@ -86,10 +88,27 @@ public class ClipboardSyncDesktop extends JFrame {
     // Lock to prevent multiple threads from reading clipboard at once
     private AtomicBoolean isProcessing = new AtomicBoolean(false);
 
-    // Deduplication Hashes
-    private volatile String lastTextHash = "";
-    private volatile int lastImageHash = 0;
-    private volatile String lastFileHash = ""; // ADD THIS
+    // Only one transfer at a time, so copies always arrive in the order they were made
+    private final AtomicBoolean isSending = new AtomicBoolean(false);
+
+    // --- WHAT HAS BEEN SYNCED ---
+    // Clipboard content counts as synced only once the phone confirmed it received it (or it came from the phone).
+    // Anything else stays "undelivered" and is sent again as soon as the phone is reachable, so a dropped
+    // connection never means having to copy something different first.
+    private static final long RETRY_INTERVAL_MS = 10000;
+    private static final int TRANSFER_STALL_MS = 10000;   // Give up when no data moves for this long
+    private static final int DELIVERY_REPLY_MS = 15000;   // Time the phone gets to save what it received
+    private final Object syncState = new Object();
+    private volatile String syncedSignature = "";          // Guarded by syncState for writes
+    private volatile String undeliveredSignature = null;   // Guarded by syncState for writes
+    private volatile long nextRetryAt = 0;
+    private volatile Copied lastReadImage = null;
+
+    private final ScheduledExecutorService stallWatchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "stall-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
 
     public ClipboardSyncDesktop() {
         setTitle("PC Clipboard Sync Server");
@@ -119,6 +138,7 @@ public class ClipboardSyncDesktop extends JFrame {
             String ip = (String) ipDropdown.getSelectedItem();
             if (ip != null && !ip.trim().isEmpty()) {
                 targetIp = ip.trim();
+                nextRetryAt = 0;
                 log("Target IP manually set to: " + targetIp);
             }
         });
@@ -155,6 +175,9 @@ public class ClipboardSyncDesktop extends JFrame {
         });
 
         systemClipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+
+        // What is on the clipboard before we start isn't pushed to the phone. Must run before anything can sync.
+        primeFromClipboard();
 
         // 1. Event Listener (Triggers instantly when OS notifies us)
         systemClipboard.addFlavorListener(e -> triggerSync());
@@ -439,18 +462,25 @@ public class ClipboardSyncDesktop extends JFrame {
 
     private void startServer() {
         new Thread(() -> {
-            try {
-                serverSocket = new ServerSocket(PORT);
-                log("Ready! Listening on Port " + PORT);
+            String lastError = null;
+            while (true) {
+                try (ServerSocket server = new ServerSocket(PORT)) {
+                    serverSocket = server;
+                    log("Ready! Listening on Port " + PORT);
+                    lastError = null;
 
-                while (true) {
-                    Socket socket = serverSocket.accept();
-                    // The sender is registered as the target phone once a real message arrives
-                    // (see receiveFromPhone), so empty probe connections are ignored.
-                    new Thread(() -> receiveFromPhone(socket)).start();
+                    while (true) {
+                        Socket socket = server.accept();
+                        // The sender is registered as the target phone once a real message arrives
+                        // (see receiveFromPhone), so empty probe connections are ignored.
+                        new Thread(() -> receiveFromPhone(socket)).start();
+                    }
+                } catch (IOException e) {
+                    // Keep listening: giving up here would mean never receiving again until a restart
+                    if (!String.valueOf(e.getMessage()).equals(lastError)) log("Server Error: " + e.getMessage() + " (retrying)");
+                    lastError = String.valueOf(e.getMessage());
                 }
-            } catch (IOException e) {
-                log("Server Error: " + e.getMessage());
+                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
             }
         }).start();
     }
@@ -474,164 +504,270 @@ public class ClipboardSyncDesktop extends JFrame {
     }
 
     // --- SENDING LOGIC ---
+
+    // Something on the clipboard. The signature identifies the content, so the same copy isn't sent twice.
+    private static class Copied {
+        final int type;
+        final String signature;
+        final String text;
+        final BufferedImage image;
+        final File file;
+
+        private Copied(int type, String signature, String text, BufferedImage image, File file) {
+            this.type = type;
+            this.signature = signature;
+            this.text = text;
+            this.image = image;
+            this.file = file;
+        }
+
+        static Copied ofText(String text) { return new Copied(TYPE_TEXT, "T:" + text, text, null, null); }
+        static Copied ofImage(BufferedImage image) { return new Copied(TYPE_IMAGE, "I:" + computeImageHash(image), null, image, null); }
+        static Copied ofFile(File file) { return new Copied(TYPE_FILE, "F:" + file.getAbsolutePath(), null, null, file); }
+
+        String label() {
+            return type == TYPE_FILE ? "File: " + file.getName() : type == TYPE_IMAGE ? "Image" : "Text";
+        }
+
+        byte[] toBytes() throws IOException {
+            if (type == TYPE_TEXT) return text.getBytes("UTF-8");
+            if (type == TYPE_IMAGE) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                ImageIO.write(image, "png", baos);
+                return baos.toByteArray();
+            }
+            byte[] fileBytes = Files.readAllBytes(file.toPath());
+            byte[] nameBytes = file.getName().getBytes("UTF-8");
+            ByteBuffer buffer = ByteBuffer.allocate(4 + nameBytes.length + fileBytes.length);
+            buffer.putInt(nameBytes.length);
+            buffer.put(nameBytes);
+            buffer.put(fileBytes);
+            return buffer.array();
+        }
+    }
+
+    // Reads the clipboard (File -> Image -> Text). Null if it is empty, unsupported or can't be read right now.
+    @SuppressWarnings("unchecked")
+    private Copied readClipboard() {
+        Transferable t = null;
+        // Fast retry loop for Snipping Tool lag
+        for (int i = 0; i < 3 && t == null; i++) {
+            try {
+                t = systemClipboard.getContents(null);
+            } catch (Exception ignored) { }
+            if (t == null) {
+                try { Thread.sleep(50); } catch (InterruptedException e) { return null; }
+            }
+        }
+        if (t == null) return null;
+
+        try {
+            if (t.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                java.util.List<File> fileList = (java.util.List<File>) t.getTransferData(DataFlavor.javaFileListFlavor);
+                if (fileList != null && !fileList.isEmpty()) return Copied.ofFile(fileList.get(0)); // First file copied
+            }
+            if (t.isDataFlavorSupported(DataFlavor.imageFlavor)) {
+                Object rawData = t.getTransferData(DataFlavor.imageFlavor);
+                Copied last = lastReadImage;
+                if (last != null && last.image == rawData) return last; // Same object as the last poll: skip hashing it again
+                if (!(rawData instanceof Image)) return null;
+                Copied copied = Copied.ofImage(toBufferedImage((Image) rawData));
+                lastReadImage = copied;
+                return copied;
+            }
+            if (t.isDataFlavorSupported(DataFlavor.stringFlavor)) {
+                String text = (String) t.getTransferData(DataFlavor.stringFlavor);
+                return text == null || text.isEmpty() ? null : Copied.ofText(text);
+            }
+        } catch (Exception ignored) {
+            // The clipboard changed or was busy while reading: the next poll tries again
+        }
+        return null;
+    }
+
     private void checkAndSyncClipboard() {
-        if (!isProcessing.compareAndSet(false, true)) return; // Double check lock
-        if (targetIp == null || targetIp.isEmpty()) {
-            isProcessing.set(false);
+        if (targetIp == null || targetIp.isEmpty()) return;
+        if (!isSending.compareAndSet(false, true)) return;
+        try {
+            Copied copied;
+            if (!isProcessing.compareAndSet(false, true)) return; // Double check lock
+            try {
+                copied = readClipboard();
+                if (copied == null || copied.signature.equals(syncedSignature)) return; // Already on the phone
+                if (copied.signature.equals(undeliveredSignature) && System.currentTimeMillis() < nextRetryAt) return;
+                synchronized (syncState) {
+                    syncedSignature = copied.signature; // Taken back below if it doesn't arrive
+                }
+            } finally {
+                isProcessing.set(false); // Release lock: receiving must not have to wait for a slow transfer
+            }
+            sendToTarget(copied);
+        } finally {
+            isSending.set(false);
+        }
+    }
+
+    private void sendToTarget(Copied copied) {
+        final String ip = targetIp;
+        boolean retry = copied.signature.equals(undeliveredSignature);
+
+        byte[] data;
+        try {
+            if (copied.file != null && copied.file.isDirectory()) throw new IOException("folders can't be sent");
+            data = copied.toBytes();
+        } catch (Exception | OutOfMemoryError e) {
+            // Nothing the phone can fix, so don't keep trying
+            log("Could not read " + copied.label() + " (" + e.getMessage() + ")");
+            clearUndelivered();
             return;
         }
 
-        try {
-            Transferable t = null;
+        if (!retry) log("Sending " + copied.label() + "...");
+        String error = null;
+        boolean connected = false;
+        AtomicLong lastProgress = new AtomicLong(System.nanoTime());
+        AtomicBoolean stalled = new AtomicBoolean(false);
+        ScheduledFuture<?> watchdog = null;
+        try (Socket socket = connectTo(ip)) {
+            connected = true;
+            // Writing has no timeout of its own: without this, one frozen phone would block sending forever
+            watchdog = stallWatchdog.scheduleAtFixedRate(() -> {
+                if (System.nanoTime() - lastProgress.get() < TimeUnit.MILLISECONDS.toNanos(TRANSFER_STALL_MS)) return;
+                stalled.set(true);
+                try { socket.close(); } catch (IOException ignored) { }
+            }, 1, 1, TimeUnit.SECONDS);
 
-            // Fast retry loop for Snipping Tool lag
-            for (int i = 0; i < 3; i++) {
-                try {
-                    t = systemClipboard.getContents(null);
-                    if (t != null) break;
-                    Thread.sleep(50);
-                } catch (Exception e) {
-                    try { Thread.sleep(50); } catch (Exception ignored){}
-                }
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            out.writeInt(copied.type);
+            out.writeInt(data.length);
+            for (int off = 0; off < data.length; off += 64 * 1024) {
+                out.write(data, off, Math.min(64 * 1024, data.length - off));
+                lastProgress.set(System.nanoTime());
             }
+            out.flush();
+            watchdog.cancel(false);
 
-            if (t == null) {
-                isProcessing.set(false);
-                return;
-            }
-
-            // 1. FILE HANDLER
-            if (t.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                try {
-                    java.util.List<File> fileList = (java.util.List<File>) t.getTransferData(DataFlavor.javaFileListFlavor);
-                    if (fileList != null && !fileList.isEmpty()) {
-                        File file = fileList.get(0); // Send the first file copied
-
-                        String filePath = file.getAbsolutePath();
-
-                        // ONLY SEND IF IT'S A NEW FILE
-                        if (!filePath.equals(lastFileHash)) {
-                            lastFileHash = filePath; // Update the hash so it doesn't loop
-
-                            byte[] fileBytes = Files.readAllBytes(file.toPath());
-                            byte[] nameBytes = file.getName().getBytes("UTF-8");
-
-                            // Build Payload
-                            ByteBuffer buffer = ByteBuffer.allocate(4 + nameBytes.length + fileBytes.length);
-                            buffer.putInt(nameBytes.length);
-                            buffer.put(nameBytes);
-                            buffer.put(fileBytes);
-
-                            log("Sending File: " + file.getName() + "...");
-                            sendDataToIp(targetIp, TYPE_FILE, buffer.array()); // Type 4 = Generic File
-
-                            // Reset the other hashes
-                            lastImageHash = 0;
-                            lastTextHash = "";
-                        }
-
-                        isProcessing.set(false);
-                        return;
-                    }
-                } catch (Exception e) {
-                    log("File read failed: " + e.getMessage());
-                }
-            }
-
-            // 2. IMAGE HANDLER (With Fast Hash Check)
-            if (t.isDataFlavorSupported(DataFlavor.imageFlavor)) {
-                try {
-                    Object rawData = t.getTransferData(DataFlavor.imageFlavor);
-                    if (rawData instanceof Image) {
-                        BufferedImage image = toBufferedImage((Image) rawData);
-
-                        // Ultra-lightweight hash: Dims + Center Pixel + Corner Pixel
-                        // This is extremely fast (milliseconds)
-                        int currentHash = computeImageHash(image);
-
-                        if (currentHash != lastImageHash) {
-                            lastImageHash = currentHash; // Update immediately
-
-                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                            ImageIO.write(image, "png", baos);
-                            log("Sending Image to Phone...");
-                            sendDataToIp(targetIp, TYPE_IMAGE, baos.toByteArray());
-
-                            lastTextHash = ""; // Reset text hash
-                            lastFileHash = ""; // ADD THIS: Reset file hash
-                        }
-                        // If hash matches, do nothing (we already sent it)
-                    }
-                } catch (Exception e) {
-                    // Image read failed (maybe clipboard cleared)
-                }
-            }
-
-            // 3. TEXT HANDLER
-            else if (t.isDataFlavorSupported(DataFlavor.stringFlavor)) {
-                try {
-                    String text = (String) t.getTransferData(DataFlavor.stringFlavor);
-                    if (text != null && !text.equals(lastTextHash)) {
-                        lastTextHash = text;
-                        log("Sending Text to Phone...");
-                        sendDataToIp(targetIp, TYPE_TEXT, text.getBytes("UTF-8"));
-                        lastImageHash = 0; // Reset image hash
-                        lastFileHash = ""; // ADD THIS: Reset file hash
-                    }
-                } catch (Exception e) {
-                    // Text read failed
-                }
-            }
-
-        } catch (Exception e) {
-            // General clipboard error
+            // "Written" only means it left this PC: Android may have frozen the app. The phone closes the
+            // connection after reading the whole message, so wait for that as proof that it arrived.
+            socket.shutdownOutput();
+            socket.setSoTimeout(DELIVERY_REPLY_MS);
+            InputStream in = socket.getInputStream();
+            while (in.read() != -1) { }
+        } catch (SocketTimeoutException e) {
+            error = connected ? "the phone did not respond" : "the phone is not reachable";
+            if (connected) stalled.set(true);
+        } catch (IOException e) {
+            error = stalled.get() ? "the phone stopped responding" : String.valueOf(e.getMessage());
         } finally {
-            isProcessing.set(false); // Release lock
+            if (watchdog != null) watchdog.cancel(false);
         }
-    }
 
-    // Records what is currently on the clipboard as "already sent" WITHOUT sending it,
-    // so a freshly paired phone only receives things copied after pairing.
-    // Mirrors the File -> Image -> Text priority used in checkAndSyncClipboard().
-    @SuppressWarnings("unchecked")
-    private void primeHashesFromClipboard() {
-        try {
-            Transferable t = systemClipboard.getContents(null);
-            if (t == null) return;
-
-            if (t.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                try {
-                    java.util.List<File> fileList = (java.util.List<File>) t.getTransferData(DataFlavor.javaFileListFlavor);
-                    if (fileList != null && !fileList.isEmpty()) {
-                        lastFileHash = fileList.get(0).getAbsolutePath();
-                        return;
-                    }
-                } catch (Exception ignored) { }
-            }
-
-            if (t.isDataFlavorSupported(DataFlavor.imageFlavor)) {
-                Object rawData = t.getTransferData(DataFlavor.imageFlavor);
-                if (rawData instanceof Image) {
-                    lastImageHash = computeImageHash(toBufferedImage((Image) rawData));
+        if (error == null) {
+            clearUndelivered();
+            log(retry ? copied.label() + " delivered now that the phone is back." : "Sent Successfully!");
+            if (ip.equals(pairedPhoneIp)) {
+                lastPhoneSeenAt = System.currentTimeMillis();
+                if (!phoneOnline) {
+                    phoneOnline = true;
+                    setPairedStatus("<font color='#2e7d32'>Connected</font>");
                 }
-            } else if (t.isDataFlavorSupported(DataFlavor.stringFlavor)) {
-                String text = (String) t.getTransferData(DataFlavor.stringFlavor);
-                if (text != null) lastTextHash = text;
             }
-        } catch (Exception ignored) {
-            // Clipboard busy/unreadable - nothing to prime
+        } else {
+            markUndelivered(copied, ip, stalled.get(), error);
         }
     }
 
+    private void markUndelivered(Copied copied, String ip, boolean frozen, String error) {
+        boolean firstFailure;
+        synchronized (syncState) {
+            if (!copied.signature.equals(syncedSignature)) return; // Replaced by something received meanwhile
+            syncedSignature = "";
+            firstFailure = !copied.signature.equals(undeliveredSignature);
+            undeliveredSignature = copied.signature;
+            if (!ip.equals(targetIp)) {
+                nextRetryAt = 0; // The phone moved while we were sending
+            } else if (frozen) {
+                // It accepts data without reading it: retrying blindly would pile up copies that all arrive at
+                // once later. Wait until the phone announces itself (or a while, if it never does).
+                nextRetryAt = phoneBeaconSeen && ip.equals(pairedPhoneIp)
+                        ? Long.MAX_VALUE : System.currentTimeMillis() + 6 * RETRY_INTERVAL_MS;
+            } else {
+                nextRetryAt = System.currentTimeMillis() + RETRY_INTERVAL_MS;
+            }
+        }
+        if (firstFailure) {
+            log("Not delivered: " + error + ". It will be sent automatically when the phone is back.");
+            settings.put("undelivered", fingerprint(copied.signature)); // Still sent if this app is restarted
+            flushSettings();
+        }
+        if (ip.equals(pairedPhoneIp)) {
+            phoneOnline = false;
+            setPairedStatus("<font color='gray'>Not reachable - your last copy is sent when it's back</font>");
+        }
+    }
+
+    private void clearUndelivered() {
+        synchronized (syncState) {
+            if (undeliveredSignature == null) return;
+            undeliveredSignature = null;
+        }
+        settings.remove("undelivered");
+        flushSettings();
+    }
+
+    // Puts content that came from the phone on the clipboard and records it, so it isn't sent back.
+    // Must be called while holding the clipboard lock.
+    private void putOnClipboard(Transferable contents, Copied received) throws InterruptedException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                systemClipboard.setContents(contents, null);
+                break;
+            } catch (IllegalStateException e) { // Another program has the clipboard open right now
+                if (attempt == 10) throw e;
+                Thread.sleep(50);
+            }
+        }
+        synchronized (syncState) {
+            syncedSignature = received.signature;
+        }
+        clearUndelivered();
+    }
+
+    // Records what is on the clipboard at startup as "already synced" WITHOUT sending it, unless it is
+    // the item that could not be delivered before the app was closed.
+    private void primeFromClipboard() {
+        Copied copied = readClipboard();
+        if (copied == null) return;
+        String pending = settings.get("undelivered", null);
+        synchronized (syncState) {
+            if (fingerprint(copied.signature).equals(pending)) {
+                undeliveredSignature = copied.signature;
+            } else {
+                syncedSignature = copied.signature;
+            }
+        }
+        if (pending != null && undeliveredSignature == null) {
+            settings.remove("undelivered");
+            flushSettings();
+        }
+    }
+
+    // Only a hash is written to disk, never the clipboard content itself
+    private static String fingerprint(String signature) {
+        return Integer.toHexString(signature.hashCode()) + ":" + signature.length();
+    }
+
+    // Covers every pixel: two screenshots often have the same size, corners and centre
     private static int computeImageHash(BufferedImage image) {
         int w = image.getWidth();
         int h = image.getHeight();
-        return Objects.hash(
-            w, h,
-            image.getRGB(0, 0),
-            image.getRGB(w/2, h/2),
-            image.getRGB(w-1, h-1)
-        );
+        int hash = 31 * w + h;
+        int[] row = new int[w];
+        for (int y = 0; y < h; y++) {
+            image.getRGB(0, y, w, 1, row, 0, w);
+            for (int x = 0; x < w; x++) hash = 31 * hash + (row[x] & 0xFFFFFF); // Ignore alpha: Windows doesn't always keep it
+        }
+        return hash;
     }
 
     private BufferedImage toBufferedImage(Image img) {
@@ -646,19 +782,6 @@ public class ClipboardSyncDesktop extends JFrame {
         bGr.drawImage(img, 0, 0, null);
         bGr.dispose();
         return bimage;
-    }
-
-    private void sendDataToIp(String ip, int type, byte[] data) {
-        try (Socket socket = connectTo(ip);
-             DataOutputStream out = new DataOutputStream(socket.getOutputStream())) {
-            out.writeInt(type);
-            out.writeInt(data.length);
-            out.write(data);
-            out.flush();
-            log("Sent Successfully!");
-        } catch (IOException e) {
-            log("Send Failed: " + e.getMessage());
-        }
     }
 
     // Fails after 3 seconds instead of the OS default (~20s) if the phone has gone away
@@ -693,26 +816,22 @@ public class ClipboardSyncDesktop extends JFrame {
                 return;
             }
 
-            // We must set isProcessing=true here so our own poller doesn't
+            // We must hold the clipboard lock here so our own poller doesn't
             // try to send back what we just received!
-            isProcessing.set(true);
+            lockClipboard();
             try {
                 registerPeer(connectedIp);
 
                 if (type == TYPE_TEXT) { // Text
                     String text = new String(buffer, "UTF-8");
-                    lastTextHash = text;
-                    systemClipboard.setContents(new StringSelection(text), null);
+                    putOnClipboard(new StringSelection(text), Copied.ofText(text));
                     log("Received Text");
                 }
                 else if (type == TYPE_IMAGE) { // Image
                     ByteArrayInputStream bais = new ByteArrayInputStream(buffer);
                     BufferedImage image = ImageIO.read(bais);
                     if (image != null) {
-                        // Update hash so poller ignores this new clipboard content
-                        lastImageHash = computeImageHash(image);
-
-                        systemClipboard.setContents(new ImageTransferable(image), null);
+                        putOnClipboard(new ImageTransferable(image), Copied.ofImage(image));
                         log("Received Image");
                     }
                 }
@@ -738,12 +857,8 @@ public class ClipboardSyncDesktop extends JFrame {
                     File outFile = new File(downloadsFolder, fileName);
                     Files.write(outFile.toPath(), fileBytes);
 
-                 // ---> UPDATE THESE LINES <---
-                    // 1. Update the hash so the poller ignores this new clipboard content
-                    lastFileHash = outFile.getAbsolutePath();
-
-                    // 2. Put the actual FILE on the clipboard, not just the string path
-                    systemClipboard.setContents(new FileTransferable(outFile), null);
+                    // Put the actual FILE on the clipboard, not just the string path
+                    putOnClipboard(new FileTransferable(outFile), Copied.ofFile(outFile));
 
                     log("Received File: " + fileName + " (Saved to Downloads/ClipboardSync)");
                 }
@@ -754,7 +869,6 @@ public class ClipboardSyncDesktop extends JFrame {
             }
         } catch (Exception e) {
             log("Receive Error: " + e.getMessage());
-            isProcessing.set(false);
         }
     }
 
@@ -767,8 +881,7 @@ public class ClipboardSyncDesktop extends JFrame {
         final String displayName = phoneName;
 
         log("QR pairing request from " + displayName + " (" + phoneIp + ")");
-        // Make sure whatever is ALREADY on the desktop clipboard isn't pushed to the phone the instant it pairs
-        switchTargetWithoutResend(phoneIp);
+        registerPeer(phoneIp);
 
         pairedPhoneId = phoneId.matches(ID_PATTERN) ? phoneId : null;
         pairedPhoneName = displayName;
@@ -776,6 +889,7 @@ public class ClipboardSyncDesktop extends JFrame {
         phoneBeaconSeen = false;
         lastPhoneSeenAt = System.currentTimeMillis();
         savePairedPhone();
+        nextRetryAt = 0; // Anything that didn't get through before is sent now
         setPairedStatus("<i>Confirming...</i>");
 
         // Reply on a NEW connection to the phone's own server, exactly like clipboard data travels
@@ -805,23 +919,15 @@ public class ClipboardSyncDesktop extends JFrame {
         wakePresence(); // Announce ourselves right away
     }
 
-    // Changes the send target without pushing what is already on the desktop clipboard
-    private void switchTargetWithoutResend(String ip) {
-        // Hold the clipboard lock so the poller can't send between priming and switching
+    // Waits for the poller to finish reading the clipboard (normally instant)
+    private void lockClipboard() {
         long waitUntil = System.currentTimeMillis() + 5000;
-        boolean gotLock = false;
-        while (!gotLock && System.currentTimeMillis() < waitUntil) {
-            gotLock = isProcessing.compareAndSet(false, true);
-            if (!gotLock) {
-                try { Thread.sleep(20); } catch (InterruptedException e) { break; }
+        while (!isProcessing.compareAndSet(false, true)) {
+            if (System.currentTimeMillis() > waitUntil) {
+                isProcessing.set(true); // Something is stuck: go ahead anyway
+                return;
             }
-        }
-        if (!gotLock) isProcessing.set(true);
-        try {
-            primeHashesFromClipboard();
-            registerPeer(ip);
-        } finally {
-            isProcessing.set(false);
+            try { Thread.sleep(20); } catch (InterruptedException e) { return; }
         }
     }
 
@@ -879,7 +985,7 @@ public class ClipboardSyncDesktop extends JFrame {
     private void restorePairedPhone() {
         String ip = pairedPhoneIp;
         if (ip == null) return;
-        if (targetIp == null) switchTargetWithoutResend(ip);
+        if (targetIp == null) registerPeer(ip);
         log("Remembered phone: " + pairedPhoneName + " (" + ip + "). It reconnects automatically, even if its IP changes.");
         setPairedStatus(pairedPhoneId != null ? "<i>Waiting for phone...</i>" : null);
     }
@@ -1038,12 +1144,13 @@ public class ClipboardSyncDesktop extends JFrame {
             // Follow the phone, unless the user deliberately picked a different target
             String current = targetIp;
             boolean follow = current == null || current.equals(oldIp);
-            if (follow) switchTargetWithoutResend(ip);
+            if (follow) registerPeer(ip);
             log("Phone " + name + " is now at " + ip + (follow ? " - reconnected automatically." : "."));
             wakePresence(); // Let the phone know where we are right away too
         } else if (targetIp == null) {
-            switchTargetWithoutResend(ip);
+            registerPeer(ip);
         }
+        nextRetryAt = 0; // The phone is there: send anything that didn't get through
 
         if (moved || renamed || !phoneOnline) {
             phoneOnline = true;
